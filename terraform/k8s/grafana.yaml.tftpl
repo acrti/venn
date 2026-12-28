@@ -1,0 +1,184 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: grafana
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: grafana # linked to an IAM role by an EKS Pod Identity association
+  namespace: grafana
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: grafana
+data:
+  cloudwatch.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: CloudWatch
+        uid: cloudwatch
+        type: cloudwatch
+        access: proxy
+        isDefault: true
+        jsonData:
+          authType: default
+          defaultRegion: ${region}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-provider
+  namespace: grafana
+data:
+  lab.yaml: |
+    apiVersion: 1
+    providers:
+      - name: lab
+        type: file
+        options:
+          path: /var/lib/dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  namespace: grafana
+data:
+  lab.json: |
+    ${indent(4, dashboard)}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+      annotations:
+        lab/dashboard-hash: "${dashboard_hash}"
+        lab/secret-version: "${secret_version}"
+    spec:
+      serviceAccountName: grafana
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        fsGroup: 472
+      # Copies the admin password from Secrets Manager to an in-memory volume.
+      initContainers:
+        - name: admin-password
+          image: ${image}
+          command: ["python", "write_secret.py", "${admin_secret_arn}", "/run/admin/password"]
+          env:
+            - name: AWS_DEFAULT_REGION
+              value: ${region}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: admin-password
+              mountPath: /run/admin
+      containers:
+        - name: grafana
+          image: docker.io/grafana/grafana:13.4.1
+          ports:
+            - containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD__FILE
+              value: /run/admin/password
+            # CloudWatch is a separate plugin in Grafana 13. Install it before start-up,
+            # so that the data source works from the first request.
+            - name: GF_PLUGINS_PREINSTALL_SYNC
+              value: cloudwatch
+            - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH
+              value: /var/lib/dashboards/lab.json
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: admin-password
+              mountPath: /run/admin
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/grafana
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+            - name: dashboard-provider
+              mountPath: /etc/grafana/provisioning/dashboards
+            - name: dashboards
+              mountPath: /var/lib/dashboards
+      volumes:
+        - name: admin-password
+          emptyDir:
+            medium: Memory
+        # No EBS volume, so nothing is left behind on destroy. Dashboards you create in
+        # the web interface are lost when this pod restarts.
+        - name: data
+          emptyDir: {}
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+        - name: dashboard-provider
+          configMap:
+            name: grafana-dashboard-provider
+        - name: dashboards
+          configMap:
+            name: grafana-dashboards
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: grafana
+spec:
+  type: NodePort
+  selector:
+    app: grafana
+  ports:
+    - port: 80
+      targetPort: 3000
+      nodePort: ${node_port}
